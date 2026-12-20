@@ -8,7 +8,7 @@ A small Python package to scrape, parse, and tabulate your hourly energy usage d
 
 I made this code as a little personal project, because we had done some energy efficiency upgrades to our house, and I wanted to understand how much of an impact these were having on our bills. The BGE account website provides very useful hour-by-hour usage plots for electricity and gas. Cool! However, they don't provide a way to download that usage data in bulk.
 
-PyBGE gets around this problem by logging into the BGE website on your behalf, navigating to the hourly usage plot for a given day, *screenshotting* that plot, parsing the screenshot to extract your hour-by-hour energy usage, and then repeating that process for every day within a date range you define.PyBGE then tabulates all of this usage data, and cross-references it with publicly available weather data (via the Meteostat service).
+PyBGE gets around this problem by logging into the BGE website on your behalf, navigating to the hourly usage plot for a given day, *screenshotting* that plot, parsing the screenshot to extract your hour-by-hour energy usage, and then repeating that process for every day within a date range you define. PyBGE then tabulates all of this usage data, and cross-references it with publicly available weather data (via the Meteostat service).
 
 PyBGE also provides functionality to let you use this data for some analysis!
 
