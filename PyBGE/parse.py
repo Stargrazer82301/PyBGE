@@ -4,13 +4,15 @@ pybge.parse
 Parses BGE usage bar-chart screenshot PNGs into a gzipped CSV of hourly
 electricity and gas usage.
 
-This is a direct refactoring of ``BGE_Parse.py``; all hard-coded paths
-have been replaced with function parameters.
+Pixel coordinates of the chart are anchored to the OCR'd position of the
+y-axis unit word ("kWh" / "therms") in each screenshot, so that page
+banners or small layout shifts do not break the bar-height measurements.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 import datetime
 from typing import Optional
@@ -20,7 +22,7 @@ import pandas as pd
 import PIL.Image
 import pytesseract
 
-from .utils import time_est, configure_tesseract
+from .utils import time_est, configure_tesseract, drop_index_cols
 
 # ---------------------------------------------------------------------------
 # Constants -- pixel geometry of the BGE bar chart at 1440 x 1600 viewport
@@ -32,57 +34,84 @@ _BAR_Y_MIN = 509
 _BAR_Y_MAX = 813
 
 _LABEL_X_MIN = 448
-_LABEL_X_MAX = 542
+_LABEL_X_MAX = 547
 _LABEL_Y_MIN = 500
 _LABEL_Y_MAX = 516
 
-_SORRY_X_MIN = 460
-_SORRY_X_MAX = 1200
-_SORRY_Y_MIN = 400
-_SORRY_Y_MAX = 800
+# Reference location of the top-left corner of the y-axis unit word
+# ("kWh" / "therms") in a nominally-laid-out screenshot.  The actual position
+# of that word in each screenshot is located via OCR, and the difference
+# gives the x/y offset to apply to all other pixel coordinates.
+_LABEL_X_REF = 499
+_LABEL_Y_REF = 503
 
 _BAR_RGB = np.array([23, 13, 103], dtype=np.uint8)
-_HEADER_RGB = np.array([23, 13, 103], dtype=np.uint8)
 
 _FUELS = ["Electricity", "Gas"]
+
+# Words that indicate BGE has no data for the day (rather than a bad render)
+_NO_DATA_WORDS = {"sorry", "authorized"}
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _y_offset(img: PIL.Image.Image) -> int:
-    """Return the vertical pixel offset introduced by a page banner, if any."""
-    where_header = np.all(np.array(img) == _HEADER_RGB, axis=-1)
-    rows = np.where(where_header)[0]
-    return int(rows.min()) if rows.size > 0 else 0
+def _unit_label_target(fuel: str) -> str:
+    return "kwh" if fuel.startswith("E") else "therms"
+
+
+def _locate_unit_label(
+    img: PIL.Image.Image,
+    fuel: str,
+) -> tuple[Optional[tuple[int, int]], set[str]]:
+    """Run OCR over the whole screenshot and find the y-axis unit word.
+
+    Returns ``((x_offset, y_offset), words)`` where the offsets are the pixel
+    shift of the unit word relative to its reference position, or
+    ``(None, words)`` if the unit word was not found.  ``words`` is the set
+    of all lower-cased words OCR'd from the image, for diagnosing failures.
+    """
+    img_strdata = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+    target = _unit_label_target(fuel)
+    words: set[str] = set()
+    exact: Optional[tuple[int, int]] = None
+    fuzzy: Optional[tuple[int, int]] = None
+    for w, img_word in enumerate(img_strdata["text"]):
+        word = re.sub(r"[^a-z0-9]", "", str(img_word).lower())
+        if not word:
+            continue
+        words.add(word)
+        pos = (
+            int(img_strdata["left"][w]) - _LABEL_X_REF,
+            int(img_strdata["top"][w]) - _LABEL_Y_REF,
+        )
+        if exact is None and word == target:
+            exact = pos
+        # Fallback for OCR merging the unit with the number, e.g. "200kwh"
+        elif fuzzy is None and word.endswith(target):
+            fuzzy = pos
+    return (exact if exact is not None else fuzzy), words
 
 
 def _read_label_max(
     img: PIL.Image.Image,
     fuel: str,
     date_string: str,
+    x_off: int,
     y_off: int,
 ) -> float:
     """OCR the y-axis maximum label and return it as a float (or NaN)."""
     label_img = img.crop(
-        (_LABEL_X_MIN, _LABEL_Y_MIN + y_off, _LABEL_X_MAX, _LABEL_Y_MAX + y_off)
-    )
-    label_str = pytesseract.image_to_string(label_img).replace("\n", "").replace(",", "")
-
-    if len(label_str) == 0:
-        sorry_img = img.crop(
-            (_SORRY_X_MIN, _SORRY_Y_MIN + y_off, _SORRY_X_MAX, _SORRY_Y_MAX + y_off)
+        (
+            _LABEL_X_MIN + x_off,
+            _LABEL_Y_MIN + y_off,
+            _LABEL_X_MAX + x_off,
+            _LABEL_Y_MAX + y_off,
         )
-        sorry_str = pytesseract.image_to_string(sorry_img)
-        if "sorry" in sorry_str.lower() or "authorized" in sorry_str.lower():
-            print(f"No data for {fuel} for {date_string}; recording NaN usage")
-        else:
-            print(
-                f"No webpage data for {date_string} {fuel}; "
-                "perhaps page didn't finish loading?"
-            )
-        return float("nan")
+    )
+    label_str = pytesseract.image_to_string(label_img)
+    label_str = label_str.replace("\n", "").replace(",", "").replace(":", "")
 
     if fuel.startswith("E"):
         label_str = label_str.replace(" KWh", "").replace(" kWh", "")
@@ -90,8 +119,12 @@ def _read_label_max(
         label_str = label_str.replace(" therms", "").replace(" therm", "")
     try:
         return float(label_str)
-    except:
-        breakpoint()
+    except ValueError:
+        print(
+            f"Could not read y-axis maximum for {date_string} {fuel} "
+            f"(OCR gave {label_str!r}); recording NaN usage"
+        )
+        return float("nan")
 
 
 def _read_bar_energy(
@@ -99,12 +132,13 @@ def _read_bar_energy(
     h: int,
     bars_x_pix: np.ndarray,
     label_max: float,
+    x_off: int,
     y_off: int,
 ) -> float:
     """Return the energy reading for hour h by measuring bar height."""
     bar_x_center = bars_x_pix[h]
-    bar_x_lo = bar_x_center - _BAR_X_WIDTH // 2
-    bar_x_hi = bar_x_center + _BAR_X_WIDTH // 2
+    bar_x_lo = bar_x_center - _BAR_X_WIDTH // 2 + x_off
+    bar_x_hi = bar_x_center + _BAR_X_WIDTH // 2 + x_off
     img_bar = img.crop((bar_x_lo, _BAR_Y_MIN + y_off, bar_x_hi, _BAR_Y_MAX + y_off))
 
     img_bar_arr = np.flip(np.array(img_bar), axis=0)
@@ -207,8 +241,7 @@ def parse(
     # ------------------------------------------------------------------ #
     if append:
         thermo_frame = pd.read_csv(out_path, parse_dates=["date"])
-        if "Unnamed: 0" in thermo_frame.columns:
-            thermo_frame = thermo_frame.drop("Unnamed: 0", axis=1)
+        thermo_frame = drop_index_cols(thermo_frame)
         thermo_dict = thermo_frame.transpose().to_dict()
         dict_list: list[dict] = [thermo_dict[i] for i in range(len(thermo_dict))]
     else:
@@ -225,18 +258,38 @@ def parse(
         date_string = date.strftime("%Y-%m-%d")
 
         fuel_data: dict[str, dict] = {}
-        y_off = 0
         for fuel in _FUELS:
+            no_data = {"img": None, "label_max": float("nan"), "x_off": 0, "y_off": 0}
             img_path = os.path.join(img_dir, f"{date_string}_{fuel}.png")
             if not os.path.exists(img_path):
                 print(f"Screenshot not found: {img_path}; skipping.")
-                fuel_data[fuel] = {"img": None, "label_max": float("nan")}
+                fuel_data[fuel] = no_data
                 continue
 
             img = PIL.Image.open(img_path)
-            y_off = _y_offset(img)
-            label_max = _read_label_max(img, fuel, date_string, y_off)
-            fuel_data[fuel] = {"img": img, "label_max": label_max}
+
+            # Anchor all pixel coordinates to the OCR'd position of the
+            # y-axis unit word, so banners / layout shifts don't break parsing.
+            # A "Sorry, this information isn't available" page takes priority,
+            # since its faded placeholder chart may still OCR a unit word.
+            offsets, words = _locate_unit_label(img, fuel)
+            if words & _NO_DATA_WORDS:
+                print(f"No data for {fuel} for {date_string}; recording NaN usage")
+                fuel_data[fuel] = no_data
+                continue
+            if offsets is None:
+                print(
+                    f"No webpage data for {date_string} {fuel}; "
+                    "perhaps page didn't finish loading?"
+                )
+                fuel_data[fuel] = no_data
+                continue
+
+            x_off, y_off = offsets
+            label_max = _read_label_max(img, fuel, date_string, x_off, y_off)
+            fuel_data[fuel] = {
+                "img": img, "label_max": label_max, "x_off": x_off, "y_off": y_off,
+            }
 
         for h in range(24):
             hour_dict: dict = {
@@ -244,6 +297,7 @@ def parse(
                 "date_hour":        h,
                 "date_weekdayname": date.strftime("%A"),
                 "date_weekday":     date.strftime("%w"),
+                "date_weekend":     float(date.isoweekday() >= 6),
                 "date_day":         date.strftime("%d"),
                 "date_month":       date.strftime("%m"),
                 "date_monthname":   date.strftime("%B"),
@@ -256,7 +310,8 @@ def parse(
                     bar_energy = float("nan")
                 else:
                     bar_energy = _read_bar_energy(
-                        fd["img"], h, bars_x_pix, fd["label_max"], y_off
+                        fd["img"], h, bars_x_pix, fd["label_max"],
+                        fd["x_off"], fd["y_off"],
                     )
 
                 if fuel.startswith("E"):

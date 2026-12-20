@@ -8,6 +8,7 @@ computes 24-hour rolling totals / averages.
 from __future__ import annotations
 
 import os
+import calendar
 import datetime
 from typing import Optional
 
@@ -18,7 +19,7 @@ import meteostat
 from meteostat import Provider
 from meteostat.enumerations import Parameter
 
-from .utils import c_to_f
+from .utils import c_to_f, drop_index_cols
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -156,16 +157,24 @@ def collate(
     append = os.path.exists(out_path)
 
     thermo_hourly = pd.read_csv(usage_path)
-    if "Unnamed: 0" in thermo_hourly.columns:
-        thermo_hourly = thermo_hourly.drop("Unnamed: 0", axis=1)
+    thermo_hourly = drop_index_cols(thermo_hourly)
     thermo_hourly["date"] = pd.to_datetime(thermo_hourly["date"])
     thermo_hourly = thermo_hourly.drop_duplicates(subset=["date"], keep="first")
+
+    # Decimal-year column, for ease of inspection / plotting
+    if "date_deciyear" not in thermo_hourly.columns:
+        yearday = thermo_hourly["date"].dt.dayofyear.astype(float)
+        year = thermo_hourly["date"].dt.year
+        days_in_year = 365.0 + year.apply(calendar.isleap).astype(float)
+        date_deciyear = year.astype(float) + (yearday - 1.0) / days_in_year
+        insert_at = thermo_hourly.columns.get_loc("date_year") + 1 \
+            if "date_year" in thermo_hourly.columns else len(thermo_hourly.columns)
+        thermo_hourly.insert(insert_at, "date_deciyear", date_deciyear)
 
     thermo_hourly_old: pd.DataFrame | None = None
     if append:
         thermo_hourly_old = pd.read_csv(out_path, parse_dates=["date"])
-        if "Unnamed: 0" in thermo_hourly_old.columns:
-            thermo_hourly_old = thermo_hourly_old.drop("Unnamed: 0", axis=1)
+        thermo_hourly_old = drop_index_cols(thermo_hourly_old)
 
     # ------------------------------------------------------------------ #
     # Determine weather data start date
