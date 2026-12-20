@@ -61,3 +61,13 @@ def c_to_f(celsius):
     """Convert Celsius values to Fahrenheit.  Works on scalars, arrays, and
     pandas Series alike."""
     return celsius * 9.0 / 5.0 + 32.0
+
+
+def drop_index_cols(frame):
+    """Drop any stray index columns (``Unnamed: 0``, ``col1``, ...) that
+    accumulate when a DataFrame is round-tripped through CSV."""
+    stray = [
+        col for col in frame.columns
+        if ("unnamed" in str(col).lower()) or (str(col).lower() == "col1")
+    ]
+    return frame.drop(columns=stray) if stray else frame
